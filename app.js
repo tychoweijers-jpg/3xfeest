@@ -9,6 +9,9 @@ const MAX_AVOID_ATTEMPTS = 6;
 const AVOID_RADIUS_M = 90;
 const MAX_AVOID_POLYGONS = 120;
 const BOX_PAD_DEG = 0.35;
+const VALHALLA_TIMEOUT_MS = 18000;
+const BROUTER_URL = "https://brouter.de/brouter";
+const BROUTER_PROFILE = "car-eco";
 
 const state = {
   mode: "idle",
@@ -271,7 +274,7 @@ async function fetchRouteWithFallback(avoidPolygons, vehicle, giveUp) {
       const data = await fetchRoute(candidates, vehicle);
       return { data, avoid: candidates, dropped };
     } catch (error) {
-      if (!candidates.length) throw error;
+      if (!error.noPath || !candidates.length) throw error;
       giveUp.add(polygonKey(candidates.pop()));
       dropped += 1;
     }
@@ -291,16 +294,76 @@ async function fetchRoute(avoidPolygons, vehicle) {
   };
   if (avoidPolygons.length) payload.exclude_polygons = avoidPolygons;
 
-  const response = await fetch(`${VALHALLA_URL}/route`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error || JSON.stringify(data));
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), VALHALLA_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(`${VALHALLA_URL}/route`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Client-Id": "agriroute-noord-holland",
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    let data = {};
+    try {
+      data = await response.json();
+    } catch {
+      data = {};
+    }
+
+    if (!response.ok) {
+      const error = new Error(data.error || `Valhalla fout ${response.status}`);
+      error.status = response.status;
+      error.noPath =
+        response.status === 400 && /no path could be found/i.test(error.message);
+      throw error;
+    }
+    return data;
+  } catch (error) {
+    if (error.name === "AbortError") {
+      const timeoutError = new Error("Valhalla reageert niet");
+      timeoutError.network = true;
+      throw timeoutError;
+    }
+    if (!error.status) error.network = true;
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
-  return data;
+}
+
+async function fetchBrouterRoute() {
+  const { start, end } = state.points;
+  const lonlats = `${start.lon},${start.lat}|${end.lon},${end.lat}`;
+  const url =
+    `${BROUTER_URL}?lonlats=${encodeURIComponent(lonlats)}` +
+    `&profile=${encodeURIComponent(BROUTER_PROFILE)}&alternativeidx=0&format=geojson`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), VALHALLA_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error(`BRouter fout ${response.status}`);
+    const data = await response.json();
+    const feature = data.features && data.features[0];
+    const coordinates = feature && feature.geometry && feature.geometry.coordinates;
+    if (!coordinates || coordinates.length < 2) {
+      throw new Error("BRouter gaf geen route");
+    }
+    const properties = feature.properties || {};
+    return {
+      coordinates,
+      distance_km: Number(properties["track-length"] || 0) / 1000,
+      duration_min: Number(properties["total-time"] || 0) / 60,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function parseRoute(data) {
@@ -403,7 +466,30 @@ async function planRoute() {
       warnings.length ? "warn" : "ok"
     );
   } catch (error) {
-    setStatus(`Route mislukt: ${error.message}`, "error");
+    const valhallaReason = error.network
+      ? "Valhalla is niet bereikbaar"
+      : "Valhalla vond geen veilige route";
+
+    setStatus(`${valhallaReason}; noodroute proberen…`, "warn");
+
+    try {
+      const fallback = await fetchBrouterRoute();
+      const vehicle = readVehicle();
+      const conflicts = conflictsForRoute(fallback.coordinates, vehicle);
+      drawRoute(fallback.coordinates);
+      fitRoute(fallback.coordinates);
+      renderWarnings(fallback.coordinates, vehicle);
+      setStatus(
+        `${valhallaReason} — noodroute via BRouter: ${fallback.distance_km.toFixed(1)} km, ± ${Math.round(fallback.duration_min)} min.` +
+          (conflicts.length ? ` — let op: ${conflicts.length} conflict(en)` : ""),
+        conflicts.length ? "warn" : "ok"
+      );
+    } catch (fallbackError) {
+      setStatus(
+        `Route mislukt: ${valhallaReason}. Fallback mislukt: ${fallbackError.message}`,
+        "error"
+      );
+    }
   }
 }
 
