@@ -5,6 +5,10 @@ const NH_BOUNDS = [[4.4, 52.15], [5.4, 53.2]];
 const WARNING_DISTANCE_M = 50;
 const EMPTY_FC = { type: "FeatureCollection", features: [] };
 const STORAGE_KEY = "agriroute.custom-restrictions.v1";
+const MAX_AVOID_ATTEMPTS = 6;
+const AVOID_RADIUS_M = 90;
+const MAX_AVOID_POLYGONS = 120;
+const BOX_PAD_DEG = 0.35;
 
 const state = {
   mode: "idle",
@@ -170,11 +174,147 @@ function costingOptions(vehicle) {
     axle_load_t: "axle_load",
     axle_count: "axle_count",
   };
-  const options = {};
+  const options = { use_highways: 0.0 };
   for (const [source, target] of Object.entries(mapKeys)) {
     if (vehicle[source] !== null) options[target] = vehicle[source];
   }
   return options;
+}
+
+function restrictionReasons(restriction, vehicle) {
+  const reasons = [];
+  for (const [dbKey, vehicleKey, label, unit] of CHECKS) {
+    const limit = restriction[dbKey];
+    const value = vehicle[vehicleKey];
+    if (limit !== null && limit !== undefined && value !== null && value > limit) {
+      reasons.push(
+        `${label}: maximaal ${fmt(limit)} ${unit}, voertuig ${fmt(value)} ${unit}`
+      );
+    }
+  }
+  if (Number(restriction.agricultural_allowed) === 0) {
+    reasons.push("Landbouwverkeer niet toegestaan");
+  }
+  return reasons;
+}
+
+function conflictsForRoute(coords, vehicle) {
+  const warnings = [];
+  for (const restriction of state.restrictions) {
+    const distanceM = minDistanceToRouteM(
+      Number(restriction.lat),
+      Number(restriction.lon),
+      coords
+    );
+    if (distanceM > WARNING_DISTANCE_M) continue;
+    const reasons = restrictionReasons(restriction, vehicle);
+    if (!reasons.length) continue;
+    warnings.push({ ...restriction, distance_m: distanceM, reasons });
+  }
+  warnings.sort((a, b) => a.distance_m - b.distance_m);
+  return warnings;
+}
+
+function avoidPolygon(restriction) {
+  const lat = Number(restriction.lat);
+  const lon = Number(restriction.lon);
+  const dLat = AVOID_RADIUS_M / 111320;
+  const dLon = AVOID_RADIUS_M / (111320 * Math.cos((lat * Math.PI) / 180));
+  return [
+    [lon - dLon, lat - dLat],
+    [lon + dLon, lat - dLat],
+    [lon + dLon, lat + dLat],
+    [lon - dLon, lat + dLat],
+  ];
+}
+
+function polygonKey(poly) {
+  return `${poly[0][0]},${poly[0][1]}`;
+}
+
+function samePolygon(a, b) {
+  return polygonKey(a) === polygonKey(b);
+}
+
+function routeBox() {
+  const { start, end } = state.points;
+  return {
+    minLat: Math.min(start.lat, end.lat) - BOX_PAD_DEG,
+    maxLat: Math.max(start.lat, end.lat) + BOX_PAD_DEG,
+    minLon: Math.min(start.lon, end.lon) - BOX_PAD_DEG,
+    maxLon: Math.max(start.lon, end.lon) + BOX_PAD_DEG,
+  };
+}
+
+function inBox(restriction, box) {
+  const lat = Number(restriction.lat);
+  const lon = Number(restriction.lon);
+  return (
+    lat >= box.minLat && lat <= box.maxLat && lon >= box.minLon && lon <= box.maxLon
+  );
+}
+
+function initialAvoidPolygons() {
+  const box = routeBox();
+  return state.restrictions
+    .filter((r) => inBox(r, box) && Number(r.agricultural_allowed) === 0)
+    .slice(0, MAX_AVOID_POLYGONS)
+    .map(avoidPolygon);
+}
+
+async function fetchRouteWithFallback(avoidPolygons, vehicle, giveUp) {
+  const candidates = [...avoidPolygons];
+  let dropped = 0;
+
+  while (true) {
+    try {
+      const data = await fetchRoute(candidates, vehicle);
+      return { data, avoid: candidates, dropped };
+    } catch (error) {
+      if (!candidates.length) throw error;
+      giveUp.add(polygonKey(candidates.pop()));
+      dropped += 1;
+    }
+  }
+}
+
+async function fetchRoute(avoidPolygons, vehicle) {
+  const payload = {
+    locations: [
+      { lat: state.points.start.lat, lon: state.points.start.lon },
+      { lat: state.points.end.lat, lon: state.points.end.lon },
+    ],
+    costing: "truck",
+    costing_options: { truck: costingOptions(vehicle) },
+    search_filter: { exclude_restricted: true },
+    directions_options: { units: "kilometers" },
+  };
+  if (avoidPolygons.length) payload.exclude_polygons = avoidPolygons;
+
+  const response = await fetch(`${VALHALLA_URL}/route`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || JSON.stringify(data));
+  }
+  return data;
+}
+
+function parseRoute(data) {
+  const trip = data.trip || {};
+  const legs = trip.legs || [];
+  if (!legs.length) throw new Error("Geen route ontvangen");
+  const coordinates = [];
+  for (const leg of legs) coordinates.push(...decodePolyline(leg.shape));
+  const summary = trip.summary || {};
+  return {
+    coordinates,
+    distance_km: Number(summary.length || 0),
+    duration_min: Number(summary.time || 0) / 60,
+  };
 }
 
 function decodePolyline(encoded, precision = 6) {
@@ -211,49 +351,56 @@ async function planRoute() {
     return;
   }
 
-  setStatus("Route berekenen via publieke Valhalla…");
+  setStatus("Route berekenen en verboden wegen vermijden…");
   try {
-    const payload = {
-      locations: [
-        { lat: state.points.start.lat, lon: state.points.start.lon },
-        { lat: state.points.end.lat, lon: state.points.end.lon },
-      ],
-      costing: "truck",
-      costing_options: { truck: costingOptions(readVehicle()) },
-      directions_options: { units: "kilometers" },
-    };
+    const vehicle = readVehicle();
+    let avoid = initialAvoidPolygons();
+    const giveUp = new Set();
+    let last = null;
+    let warnings = [];
+    let usedFallback = false;
 
-    const response = await fetch(`${VALHALLA_URL}/route`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await response.json();
+    for (let attempt = 0; attempt < MAX_AVOID_ATTEMPTS; attempt += 1) {
+      let result;
+      try {
+        result = await fetchRouteWithFallback(avoid, vehicle, giveUp);
+      } catch (error) {
+        if (last) break;
+        throw error;
+      }
 
-    if (!response.ok) {
-      setStatus(`Valhalla: ${data.error || JSON.stringify(data)}`, "error");
-      return;
+      avoid = result.avoid;
+      usedFallback = usedFallback || result.dropped > 0;
+      last = parseRoute(result.data);
+      warnings = conflictsForRoute(last.coordinates, vehicle);
+      if (!warnings.length) break;
+
+      const extra = warnings
+        .filter((w) => inBox(w, routeBox()))
+        .map(avoidPolygon)
+        .filter((poly) => !giveUp.has(polygonKey(poly)))
+        .filter((poly) => !avoid.some((existing) => samePolygon(existing, poly)))
+        .slice(0, Math.max(0, MAX_AVOID_POLYGONS - avoid.length));
+
+      if (!extra.length) break;
+      avoid.push(...extra);
     }
 
-    const trip = data.trip || {};
-    const legs = trip.legs || [];
-    if (!legs.length) throw new Error("Geen route ontvangen");
+    if (!last) throw new Error("Geen route gevonden");
 
-    const coordinates = [];
-    for (const leg of legs) coordinates.push(...decodePolyline(leg.shape));
-    const summary = trip.summary || {};
-    const route = {
-      distance_km: Number(summary.length || 0),
-      duration_min: Number(summary.time || 0) / 60,
-    };
+    drawRoute(last.coordinates);
+    fitRoute(last.coordinates);
+    renderWarnings(last.coordinates, vehicle);
 
-    drawRoute(coordinates);
-    fitRoute(coordinates);
-    renderWarnings(coordinates, readVehicle());
-
+    const vermeden = avoid.length > 0 ? ` — ${avoid.length} verboden zone(s) vermeden` : "";
+    const rest = warnings.length
+      ? ` — let op: ${warnings.length} conflict(en) nog aanwezig`
+      : "";
+    const fallback = usedFallback ? " — niet alle verboden zones konden worden vermeden" : "";
     setStatus(
-      `Route: ${route.distance_km.toFixed(1)} km, ± ${Math.round(route.duration_min)} min.`,
-      "ok"
+      `Route: ${last.distance_km.toFixed(1)} km, ± ${Math.round(last.duration_min)} min.` +
+        vermeden + rest + fallback,
+      warnings.length ? "warn" : "ok"
     );
   } catch (error) {
     setStatus(`Route mislukt: ${error.message}`, "error");
@@ -332,36 +479,7 @@ function fmt(value) {
 }
 
 function renderWarnings(coordinates, vehicle) {
-  const warnings = [];
-
-  for (const restriction of state.restrictions) {
-    const distanceM = minDistanceToRouteM(
-      Number(restriction.lat),
-      Number(restriction.lon),
-      coordinates
-    );
-    if (distanceM > WARNING_DISTANCE_M) continue;
-
-    const reasons = [];
-    for (const [dbKey, vehicleKey, label, unit] of CHECKS) {
-      const limit = restriction[dbKey];
-      const value = vehicle[vehicleKey];
-      if (limit !== null && limit !== undefined && value !== null && value > limit) {
-        reasons.push(
-          `${label}: maximaal ${fmt(limit)} ${unit}, voertuig ${fmt(value)} ${unit}`
-        );
-      }
-    }
-
-    if (Number(restriction.agricultural_allowed) === 0) {
-      reasons.push("Landbouwverkeer niet toegestaan");
-    }
-    if (!reasons.length) continue;
-
-    warnings.push({ ...restriction, distance_m: distanceM, reasons });
-  }
-
-  warnings.sort((a, b) => a.distance_m - b.distance_m);
+  const warnings = conflictsForRoute(coordinates, vehicle);
   el("warning-count").textContent = warnings.length;
 
   const list = el("warnings");
