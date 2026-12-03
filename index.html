@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AgriRoute Noord-Holland</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <link href="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.css" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <header>
+        <h1>AgriRoute <span>Noord-Holland</span></h1>
+        <p class="sub">Routeplanner voor landbouwvoertuigen</p>
+        <div id="router-badge" class="badge">Valhalla (publiek)</div>
+      </header>
+
+      <section class="card">
+        <h2>Voertuig</h2>
+        <div class="grid2">
+          <label>Hoogte (m)
+            <input id="v-height" type="number" min="0.1" max="12" step="0.01" value="3.50" />
+          </label>
+          <label>Breedte (m)
+            <input id="v-width" type="number" min="0.1" max="6" step="0.01" value="2.55" />
+          </label>
+          <label>Lengte (m)
+            <input id="v-length" type="number" min="0.1" max="40" step="0.01" value="12.00" />
+          </label>
+          <label>Gewicht (t)
+            <input id="v-weight" type="number" min="0.1" max="100" step="0.1" value="18.0" />
+          </label>
+          <label>Aslast (t)
+            <input id="v-axle-load" type="number" min="0.1" max="30" step="0.1" value="9.0" />
+          </label>
+          <label>Aantal assen
+            <input id="v-axle-count" type="number" min="2" max="12" step="1" value="4" />
+          </label>
+        </div>
+        <p class="hint">Leeg laten = onbekend. De router gebruikt de ingevulde waarden.</p>
+      </section>
+
+      <section class="card">
+        <h2>Route</h2>
+        <div class="row">
+          <button id="pick-start" class="btn">Kies start</button>
+          <button id="pick-end" class="btn">Kies eind</button>
+        </div>
+        <p id="points" class="hint">Nog geen punten gekozen.</p>
+        <div class="row">
+          <button id="plan" class="btn primary">Bereken route</button>
+          <button id="clear-points" class="link">wis</button>
+        </div>
+        <p id="status" class="status"></p>
+      </section>
+
+      <section class="card">
+        <div class="row between">
+          <h2>Waarschuwingen</h2>
+          <span id="warning-count" class="pill">0</span>
+        </div>
+        <ul id="warnings" class="warnings">
+          <li class="empty">Nog geen route berekend.</li>
+        </ul>
+      </section>
+
+      <section class="card">
+        <div class="row between">
+          <h2>Beperkingen in beeld</h2>
+          <span id="restriction-count" class="pill">0</span>
+        </div>
+        <button id="add-restriction" class="btn">Nieuwe beperking toevoegen</button>
+        <p class="hint">
+          Klik op de kaart op de plek van de brug, tunnel of weg. Eigen punten
+          worden in deze browser bewaard.
+        </p>
+        <p><button id="clear-custom" class="link">wis mijn eigen beperkingen</button></p>
+      </section>
+
+      <footer>
+        <strong>Let op:</strong> deze site is een prototype en gebruikt een publieke
+        router. Controleer altijd de bebording. De bestuurder blijft verantwoordelijk.
+        Kaartgegevens © OpenStreetMap contributors.
+      </footer>
+    </aside>
+
+    <main id="map" aria-label="Kaart van Noord-Holland"></main>
+  </div>
+
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-box">
+      <div class="row between">
+        <h2 id="modal-title">Beperking toevoegen</h2>
+        <button id="modal-close" class="icon" aria-label="Sluiten">×</button>
+      </div>
+      <form id="restriction-form">
+        <input type="hidden" id="r-lat" />
+        <input type="hidden" id="r-lon" />
+        <p id="r-coords" class="hint"></p>
+
+        <label>Naam
+          <input id="r-name" placeholder="Bijv. brug N247" maxlength="200" />
+        </label>
+        <label>Type
+          <select id="r-kind">
+            <option value="bridge">Brug</option>
+            <option value="tunnel">Tunnel</option>
+            <option value="road">Weg</option>
+            <option value="other">Anders</option>
+          </select>
+        </label>
+
+        <div class="grid2">
+          <label>Max. hoogte (m)
+            <input id="r-height" type="number" min="0.1" max="20" step="0.01" />
+          </label>
+          <label>Max. breedte (m)
+            <input id="r-width" type="number" min="0.1" max="20" step="0.01" />
+          </label>
+          <label>Max. lengte (m)
+            <input id="r-length" type="number" min="0.1" max="60" step="0.01" />
+          </label>
+          <label>Max. gewicht (t)
+            <input id="r-weight" type="number" min="0.1" max="200" step="0.1" />
+          </label>
+          <label>Max. aslast (t)
+            <input id="r-axle" type="number" min="0.1" max="50" step="0.1" />
+          </label>
+          <label>Landbouwverkeer
+            <select id="r-agri">
+              <option value="">Onbekend</option>
+              <option value="true">Toegestaan</option>
+              <option value="false">Niet toegestaan</option>
+            </select>
+          </label>
+        </div>
+
+        <label>Bron
+          <input id="r-source" value="browser" maxlength="100" />
+        </label>
+        <label>Notities
+          <textarea id="r-notes" rows="2" maxlength="1000"></textarea>
+        </label>
+
+        <button type="submit" class="btn primary">Opslaan</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
