@@ -12,6 +12,10 @@ const BOX_PAD_DEG = 0.35;
 const VALHALLA_TIMEOUT_MS = 18000;
 const BROUTER_URL = "https://brouter.de/brouter";
 const BROUTER_PROFILE = "car-eco";
+const BROUTER_TIMEOUT_MS = 25000;
+const BROUTER_MAX_ATTEMPTS = 4;
+const BROUTER_MAX_NOGOS = 60;
+const ENDPOINT_MARGIN_M = AVOID_RADIUS_M + 10;
 
 const state = {
   mode: "idle",
@@ -257,12 +261,23 @@ function inBox(restriction, box) {
   );
 }
 
-function initialAvoidPolygons() {
+function initialAvoidPolygons(vehicle) {
   const box = routeBox();
   return state.restrictions
-    .filter((r) => inBox(r, box) && Number(r.agricultural_allowed) === 0)
+    .filter((r) => inBox(r, box) && restrictionReasons(r, vehicle).length > 0)
     .slice(0, MAX_AVOID_POLYGONS)
     .map(avoidPolygon);
+}
+
+function nearRouteEndpoints(restriction) {
+  const { start, end } = state.points;
+  if (!start || !end) return false;
+  const lat = Number(restriction.lat);
+  const lon = Number(restriction.lon);
+  return (
+    haversineM(lat, lon, start.lat, start.lon) < ENDPOINT_MARGIN_M ||
+    haversineM(lat, lon, end.lat, end.lon) < ENDPOINT_MARGIN_M
+  );
 }
 
 async function fetchRouteWithFallback(avoidPolygons, vehicle, giveUp) {
@@ -336,15 +351,22 @@ async function fetchRoute(avoidPolygons, vehicle) {
   }
 }
 
-async function fetchBrouterRoute() {
+async function fetchBrouterRoute(nogos = []) {
   const { start, end } = state.points;
   const lonlats = `${start.lon},${start.lat}|${end.lon},${end.lat}`;
-  const url =
+  let url =
     `${BROUTER_URL}?lonlats=${encodeURIComponent(lonlats)}` +
     `&profile=${encodeURIComponent(BROUTER_PROFILE)}&alternativeidx=0&format=geojson`;
 
+  if (nogos.length) {
+    const param = nogos
+      .map((nogo) => `${nogo.lon},${nogo.lat},${Math.round(nogo.radius)}`)
+      .join("|");
+    url += `&nogos=${encodeURIComponent(param)}`;
+  }
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), VALHALLA_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), BROUTER_TIMEOUT_MS);
 
   try {
     const response = await fetch(url, { signal: controller.signal });
@@ -364,6 +386,69 @@ async function fetchBrouterRoute() {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function planBrouterFallback(valhallaReason) {
+  const vehicle = readVehicle();
+  const box = routeBox();
+  const nogos = [];
+  const used = new Set();
+  let best = null;
+  let appliedNogos = 0;
+
+  for (let attempt = 0; attempt <= BROUTER_MAX_ATTEMPTS; attempt += 1) {
+    let route;
+    try {
+      route = await fetchBrouterRoute(nogos);
+    } catch (error) {
+      if (!best) throw error;
+      break;
+    }
+
+    best = route;
+    appliedNogos = nogos.length;
+
+    const conflicts = conflictsForRoute(route.coordinates, vehicle);
+    if (!conflicts.length) break;
+
+    const extra = conflicts
+      .filter((conflict) => inBox(conflict, box))
+      .filter((conflict) => !nearRouteEndpoints(conflict))
+      .map((conflict) => ({
+        key: `${conflict.lat},${conflict.lon}`,
+        lat: Number(conflict.lat),
+        lon: Number(conflict.lon),
+        radius: AVOID_RADIUS_M,
+      }))
+      .filter((nogo) => !used.has(nogo.key))
+      .slice(0, Math.max(0, BROUTER_MAX_NOGOS - nogos.length));
+
+    if (!extra.length) break;
+    extra.forEach((nogo) => {
+      used.add(nogo.key);
+      nogos.push(nogo);
+    });
+  }
+
+  const conflicts = conflictsForRoute(best.coordinates, vehicle);
+  drawRoute(best.coordinates);
+  fitRoute(best.coordinates);
+  renderWarnings(best.coordinates, vehicle);
+
+  const avoided = appliedNogos
+    ? ` — ${appliedNogos} verboden/te zwakke plek(ken) vermeden`
+    : "";
+  const rest = conflicts.length
+    ? ` — let op: ${conflicts.length} conflict(en) nog aanwezig`
+    : "";
+
+  setStatus(
+    `${valhallaReason} — noodroute via BRouter: ${best.distance_km.toFixed(1)} km, ± ${Math.round(best.duration_min)} min` +
+      avoided +
+      rest +
+      ". Noodroute controleert bekende punten, niet alle borden.",
+    conflicts.length ? "warn" : "ok"
+  );
 }
 
 function parseRoute(data) {
@@ -417,7 +502,7 @@ async function planRoute() {
   setStatus("Route berekenen en verboden wegen vermijden…");
   try {
     const vehicle = readVehicle();
-    let avoid = initialAvoidPolygons();
+    let avoid = initialAvoidPolygons(vehicle);
     const giveUp = new Set();
     let last = null;
     let warnings = [];
@@ -473,17 +558,7 @@ async function planRoute() {
     setStatus(`${valhallaReason}; noodroute proberen…`, "warn");
 
     try {
-      const fallback = await fetchBrouterRoute();
-      const vehicle = readVehicle();
-      const conflicts = conflictsForRoute(fallback.coordinates, vehicle);
-      drawRoute(fallback.coordinates);
-      fitRoute(fallback.coordinates);
-      renderWarnings(fallback.coordinates, vehicle);
-      setStatus(
-        `${valhallaReason} — noodroute via BRouter: ${fallback.distance_km.toFixed(1)} km, ± ${Math.round(fallback.duration_min)} min.` +
-          (conflicts.length ? ` — let op: ${conflicts.length} conflict(en)` : ""),
-        conflicts.length ? "warn" : "ok"
-      );
+      await planBrouterFallback(valhallaReason);
     } catch (fallbackError) {
       setStatus(
         `Route mislukt: ${valhallaReason}. Fallback mislukt: ${fallbackError.message}`,
